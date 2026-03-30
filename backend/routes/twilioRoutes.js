@@ -72,4 +72,94 @@ router.post('/recording', async (req, res) => {
   }
 });
 
+// ─── NEW: SMS Incoming Handler ───
+// Receive SMS from citizen, process with AI, and trigger callback with confirmation
+
+router.post('/sms', async (req, res) => {
+  try {
+    const smsText = req.body.Body || ''; // SMS message body
+    const smsFrom = req.body.From; // Caller's phone number
+
+    console.log(`\n[SMS RECEIVED] From: ${smsFrom} | Message: ${smsText}`);
+
+    // Respond immediately to Twilio to confirm receipt
+    const twimlResponse = `
+      <Response>
+        <Message>Thank you. Your complaint has been received. We will call you shortly with confirmation and tracking ID.</Message>
+      </Response>
+    `;
+    res.type('text/xml');
+    res.send(twimlResponse);
+
+    // ─── Async processing (non-blocking) ───
+    // Process SMS and trigger callback in background
+
+    // 1. Parse SMS text with AI
+    const aiResult = await analyzeComplaint(smsText, 'SMS Citizen', 'Via SMS');
+
+    // 2. Create complaint record
+    const trackingId = `CMP-${Math.floor(100000 + Math.random() * 900000)}`;
+    const complaint = await Complaint.create({
+      user: null,
+      name: 'SMS Citizen',
+      location: 'Via SMS',
+      complaintText: smsText,
+      category: aiResult.category || 'Other',
+      priority: aiResult.priority || 'Medium',
+      summary: aiResult.summary || smsText.substring(0, 100),
+      emailDraft: aiResult.emailDraft,
+      trackingId,
+      status: 'Pending',
+      sourceIp: req.ip
+    });
+
+    // 3. Send email notification to relevant department
+    await sendEmailNotification(complaint);
+
+    // 4. Trigger AI callback to user
+    await triggerAICallback(smsFrom, trackingId, aiResult, smsText);
+
+  } catch (error) {
+    console.error('SMS Processing Error:', error);
+    // Still respond 200 so Twilio doesn't retry
+    res.sendStatus(200);
+  }
+});
+
+// ─── Helper: Trigger outbound AI callback ───
+
+async function triggerAICallback(userPhone, trackingId, aiResult, originalText) {
+  try {
+    // Build AI voice message for callback
+    const callMessage = `
+Your civic complaint has been registered successfully.
+Tracking ID: ${trackingId}.
+Category: ${aiResult.category || 'Other'}.
+Priority level: ${aiResult.priority || 'Medium'}.
+Summary: ${aiResult.summary || originalText.substring(0, 50)}.
+Authorities have been notified and will contact you for further details.
+Thank you for helping us improve your community.
+    `;
+
+    if (twilioClient) {
+      // Option 1: Use Twilio SDK for direct outbound call
+      await twilioClient.calls.create({
+        to: userPhone,
+        from: process.env.TWILIO_PHONE_NUMBER || '+1234567890',
+        twiml: `
+          <Response>
+            <Say voice="alice">${callMessage}</Say>
+          </Response>
+        `
+      });
+      console.log(`✅ AI Callback initiated to ${userPhone} with tracking ID ${trackingId}`);
+    } else {
+      // Option 2: Fallback — log callback intent
+      console.log(`[CALLBACK MOCK] Would call ${userPhone} with message about tracking ID ${trackingId}`);
+    }
+  } catch (error) {
+    console.error(`❌ AI Callback failed for ${userPhone}:`, error.message);
+  }
+}
+
 module.exports = router;

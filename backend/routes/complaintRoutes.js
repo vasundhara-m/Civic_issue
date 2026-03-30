@@ -8,6 +8,7 @@ const { transcribeAudio } = require('../../ai-services/speechService');
 const { sendEmailNotification } = require('../../ai-services/emailService');
 const { detectComplaintFraud } = require('../utils/fraudDetection');
 const { inspectComplaintPhoto } = require('../utils/imageForensics');
+const { validateImageComplaint } = require('../utils/imageComplaintValidator');
 const { getHfFraudScore } = require('../utils/huggingFraudService');
 
 const router = express.Router();
@@ -60,7 +61,7 @@ router.post('/', authMiddleware, upload.fields([{ name: 'audio', maxCount: 1 }, 
       .limit(50)
       .select('complaintText textEmbedding trackingId');
 
-    // Run rule-based AND HF fraud detection in parallel
+    // Run STRICT 7-FACTOR fraud detection (primary) and HF for additional confidence
     const [ruleResult, hfResult] = await Promise.all([
       detectComplaintFraud({
         Complaint,
@@ -72,13 +73,20 @@ router.post('/', authMiddleware, upload.fields([{ name: 'audio', maxCount: 1 }, 
       getHfFraudScore(text, recentComplaints)
     ]);
 
-    // Prefix rule-based reasons with [RULE]
-    const ruleReasons = ruleResult.fraudReasons.map(r => r.startsWith('[') ? r : `[RULE] ${r}`);
-    // HF reasons already prefixed with [AI] in the service
-
-    // Merge scores (capped at 100)
-    let finalScore = Math.min(ruleResult.fraudScore + hfResult.score, 100);
-    let mergedReasons = [...ruleReasons, ...hfResult.reasons];
+    // Use 7-factor analysis as primary (already includes behavioral checks)
+    // HF adds auxiliary confidence boost if both agree
+    let finalScore = ruleResult.fraudScore;
+    
+    // If HF also flags it, increase confidence slightly (but don't over-escalate)
+    if (hfResult.score > 30 && ruleResult.fraudScore > 20) {
+      finalScore = Math.min(ruleResult.fraudScore + 5, 100);
+    }
+    
+    // Collect all reasons
+    let mergedReasons = [...ruleResult.fraudReasons];
+    if (hfResult.reasons && hfResult.reasons.length > 0) {
+      mergedReasons = [...mergedReasons, ...hfResult.reasons];
+    }
 
     // Embedding from HF for storage
     let textEmbedding = hfResult.embedding || null;
@@ -98,10 +106,37 @@ router.post('/', authMiddleware, upload.fields([{ name: 'audio', maxCount: 1 }, 
         photoCapturedAt = photoResult.capturedAt || null;
         photoGeo = photoResult.gps || null;
 
+        // IMAGE-TO-COMPLAINT VALIDATION: Always run, even without caption
+        const imageCaption = photoResult.caption || 'Image analysis unavailable';
+        const hasExifMetadata = !(photoResult.warnings && photoResult.warnings.length > 1);
+        const detectedObjects = photoResult.detectedObjects || [];  // NEW: From YOLO
+        
+        // If no caption could be generated, mark as suspicious (no evidence of real civic issue)
+        if (!photoResult.caption) {
+          finalScore = Math.min(finalScore + 35, 100);
+          mergedReasons.push('[IMAGE] No caption generated - image validation inconclusive');
+        }
+        
+        const imageValidation = await validateImageComplaint({
+          complaintText: text,
+          imageCaption: imageCaption,
+          detectedObjects: detectedObjects,  // NEW: Pass detected objects
+          photoHash: photoHash,
+          hasExifData: hasExifMetadata
+        });
+
+        if (imageValidation.isFraud) {
+          finalScore = Math.min(finalScore + imageValidation.fraudScore, 100);
+          mergedReasons.push(`[IMAGE] ${imageValidation.reason} (confidence: ${imageValidation.confidence}%)`);
+        } else if (imageValidation.fraudScore === 0) {
+          // Legitimate image - slight boost
+          mergedReasons.push(`[IMAGE] Image validated: real civic issue detected`);
+        }
+
         if (Array.isArray(photoResult.warnings) && photoResult.warnings.length > 0) {
           finalScore = Math.min(finalScore + 15, 100);
           for (const warning of photoResult.warnings) {
-            mergedReasons.push(`[RULE] Photo signal: ${warning}`);
+            mergedReasons.push(`[PHOTO] ${warning}`);
           }
         }
 
@@ -119,10 +154,14 @@ router.post('/', authMiddleware, upload.fields([{ name: 'audio', maxCount: 1 }, 
       }
     }
 
-    // Apply fraud status thresholds (0-19 Clean, 20-64 Suspicious, 65-100 Flagged)
+    // Apply STRICT fraud status thresholds (reduced to catch more fraud)
+    // CLEAN: 0-19, SUSPICIOUS: 20-39, FLAGGED: 40-100
     let fraudStatus = 'Clean';
-    if (finalScore >= 65) fraudStatus = 'Flagged';
-    else if (finalScore >= 20) fraudStatus = 'Suspicious';
+    if (finalScore >= 40) {
+      fraudStatus = 'Flagged';
+    } else if (finalScore >= 20) {
+      fraudStatus = 'Suspicious';
+    }
 
     // Save to Database
     const trackingId = `CMP-${Math.floor(100000 + Math.random() * 900000)}`;

@@ -19,7 +19,7 @@ const complaintSchema = new mongoose.Schema({
   trackingId: { type: String, unique: true },
   textEmbedding: [{ type: Number }],
   fraudScore: { type: Number, default: 0, min: 0, max: 100 },
-  fraudStatus: { type: String, enum: ['Clean', 'Review', 'Suspicious', 'Flagged'], default: 'Clean' },
+  fraudStatus: { type: String, enum: ['Clean', 'Suspicious', 'Flagged'], default: 'Clean' },
   fraudReasons: [{ type: String }],
   sourceIp: { type: String }
 }, { timestamps: true });

@@ -5,6 +5,14 @@ from PIL import Image, ExifTags
 import exifread
 import imagehash
 
+# Try to import YOLO for object detection
+try:
+    from ultralytics import YOLO
+    YOLO_AVAILABLE = True
+except ImportError:
+    YOLO_AVAILABLE = False
+    print("Warning: ultralytics not installed. Object detection disabled. Install with: pip install ultralytics", file=sys.stderr)
+
 
 def _ratio_to_float(value):
     try:
@@ -30,13 +38,47 @@ def _convert_gps_to_decimal(values, ref):
     return round(decimal, 6)
 
 
+def detect_objects(file_path):
+    """
+    Detect objects in image using YOLO v8
+    Returns list of detected object labels with confidence scores
+    """
+    if not YOLO_AVAILABLE:
+        return []
+    
+    try:
+        # Load YOLO model (nano for speed, will auto-download)
+        model = YOLO("yolov8n.pt")
+        
+        # Run inference
+        results = model.predict(file_path, conf=0.3, verbose=False)
+        
+        detected_objects = []
+        if results and len(results) > 0:
+            for result in results:
+                if hasattr(result, 'boxes') and result.boxes is not None:
+                    for box in result.boxes:
+                        class_id = int(box.cls[0])
+                        class_name = result.names[class_id]
+                        confidence = float(box.conf[0])
+                        detected_objects.append({
+                            "object": class_name,
+                            "confidence": round(confidence, 2)
+                        })
+        
+        return detected_objects
+    except Exception as e:
+        return []  # Silently fail if YOLO unavailable
+
+
 def analyze_image(file_path):
     result = {
         "ok": True,
         "hash": None,
         "capturedAt": None,
         "gps": None,
-        "warnings": []
+        "warnings": [],
+        "detectedObjects": []  # NEW: Object detection results
     }
 
     with open(file_path, "rb") as f:
@@ -44,6 +86,11 @@ def analyze_image(file_path):
 
     image = Image.open(io.BytesIO(data))
     result["hash"] = str(imagehash.phash(image))
+
+    # NEW: Run YOLO object detection
+    detected_objects = detect_objects(file_path)
+    if detected_objects:
+        result["detectedObjects"] = detected_objects
 
     tags = exifread.process_file(io.BytesIO(data), details=False)
 
